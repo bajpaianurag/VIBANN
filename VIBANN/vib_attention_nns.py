@@ -27,12 +27,14 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import distance
 from scipy.special import logsumexp
 from scipy.linalg import solve_triangular
+from scipy.integrate import trapezoid
 import tensorflow as tf
 from tensorflow.keras import layers, models
 from tensorflow.keras.losses import MeanSquaredError
 from tensorflow.keras.callbacks import Callback, EarlyStopping
 from tqdm import trange
 import optuna
+import shap
 from optuna.samplers import TPESampler
 from collections import Counter
 import random
@@ -1637,6 +1639,51 @@ pd.DataFrame({
     "RMSE_HV": rmse_list
 }).to_csv(test_eval_dir / "bootstrap_rmse_replicates.csv", index=False, float_format="%.17g")
 
+np.savez_compressed(
+    test_eval_dir / "test_prediction_bootstrap_audit.npz",
+
+    test_dataset_row_ids=test_ids_eval,
+    fit_dataset_row_ids=fit_ids,
+    calibration_dataset_row_ids=cal_ids,
+
+    measured_hv=y_true,
+    mc_draws_scaled=y_pred_samples_s,
+    mc_draws_hv=test_mc_draws_hv,
+
+    point_predictions_hv=y_pred,
+    mc_std_hv=test_mc_std_hv,
+
+    interval_lower_hv=y_lo,
+    interval_upper_hv=y_hi,
+
+    squared_errors_hv2=residual_hv**2,
+
+    bootstrap_test_position_indices=bootstrap_indices,
+    bootstrap_rmse_hv=rmse_list,
+
+    test_rmse_hv=rmse,
+
+    bootstrap_ci_hv=np.asarray([
+        rmse_lower,
+        rmse_upper
+    ]),
+
+    load_scaler_mean=np.asarray(scaler_load_final.mean_),
+    load_scaler_scale=np.asarray(scaler_load_final.scale_),
+
+    target_scaler_mean=y_mu_final,
+    target_scaler_sd=y_sd_final,
+
+    test_mc_seed=TEST_MC_SEED,
+    bootstrap_seed=BOOTSTRAP_SEED
+)
+
+
+reloaded_test = pd.read_csv(
+    test_eval_dir / "test_predictions_source_data.csv",
+    float_precision="round_trip"
+)
+
 reloaded_test = pd.read_csv(test_eval_dir / "test_predictions_source_data.csv",
                             float_precision="round_trip")
 np.testing.assert_array_equal(reloaded_test["dataset_row_index0"].to_numpy(), test_ids_eval)
@@ -2149,7 +2196,7 @@ interval_widths = np.asarray(interval_widths, dtype=np.float32)
 
 abs_miscal = np.abs(coverage_probabilities - confidence_levels)
 mace = float(np.mean(abs_miscal))
-imce = float(np.trapz(abs_miscal, confidence_levels))
+imce = float(trapezoid(abs_miscal,confidence_levels))
 print(f"Calibration (HV): MACE={mace:.4f}, IMCE={imce:.4f}")
 
 # Reliability diagram
@@ -3088,7 +3135,10 @@ try:
 except Exception:
     pass
 
-latent_vectors_test = latent_model.predict([Xc_test, Xl_test], verbose=0).astype(np.float32)
+latent_vectors_test = latent_extractor_final.predict(
+    [Xc_test, Xl_test],
+    verbose=0
+).astype(np.float32)
 
 out_det = final_model([Xc_test, Xl_test], training=False)
 y_tensor = get_output_layer_tensor(out_det)
@@ -3100,9 +3150,17 @@ if latent_vectors_test.shape[0] != hardness_preds_hv.shape[0]:
     raise ValueError(f"Mismatch: latents N={latent_vectors_test.shape[0]} vs preds N={hardness_preds_hv.shape[0]}")
 
 # PCA basis fit on TRAIN-FIT latents
-Z_train = latent_model.predict(
-    [np.asarray(X_comp_train_fit, dtype=np.float32),
-     ensure_2d_col(np.asarray(X_load_train_fit, dtype=np.float32))],
+Z_train = latent_extractor_final.predict(
+    [
+        np.asarray(X_comp_train_fit, dtype=np.float32),
+
+        ensure_2d_col(
+            np.asarray(
+                X_load_train_fit,
+                dtype=np.float32
+            )
+        )
+    ],
     verbose=0
 ).astype(np.float32)
 
@@ -3504,9 +3562,9 @@ LCB_TARGET = float(np.quantile(lcb_train_1N[peak_mask], LCB_PEAK_Q))
 
 SIGMA_REF_Q75 = float(np.quantile(sig_train_1N, 0.75))
 
-print(f"[TRAIN@1N] mu_peak_thr = q{MU_PEAK_Q:.3f}(mu) = {mu_peak_thr:.2f} HV")
-print(f"[TRAIN@1N] LCB_TARGET  = q{LCB_PEAK_Q:.2f}(LCB | mu>=mu_peak_thr) = {LCB_TARGET:.2f} HV")
-print(f"[TRAIN@1N] sigma_ref_q75 = {SIGMA_REF_Q75:.2f} HV")
+print(f"[TRAIN@0.5N] mu_peak_thr = q{MU_PEAK_Q:.3f}(mu) = {mu_peak_thr:.2f} HV")
+print(f"[TRAIN@0.5N] LCB_TARGET  = q{LCB_PEAK_Q:.2f}(LCB | mu>=mu_peak_thr) = {LCB_TARGET:.2f} HV")
+print(f"[TRAIN@0.5N] sigma_ref_q75 = {SIGMA_REF_Q75:.2f} HV")
 
 # Target + penalties
 BETA_TILT = float(0.25)
@@ -4105,8 +4163,8 @@ lcb_train_hv = (mu_train_mc_hv - z_conf_seed * sigma_train_hv).astype(np.float32
 
 MU_TARGET_Q_DIAG = float(0.99)
 MU_TARGET_DIAG = float(np.quantile(mu_train_mc_hv, MU_TARGET_Q_DIAG))
-print(f"[TRAIN@1N diag] MU_TARGET_DIAG = q{MU_TARGET_Q_DIAG:.2f}(mu) = {MU_TARGET_DIAG:.2f} HV")
-print(f"[TRAIN@1N]      LCB_TARGET     = {float(LCB_TARGET):.2f} HV (from Block-1 calibration)")
+print(f"[TRAIN@0.5N diag] MU_TARGET_DIAG = q{MU_TARGET_Q_DIAG:.2f}(mu) = {MU_TARGET_DIAG:.2f} HV")
+print(f"[TRAIN@0.5N]      LCB_TARGET     = {float(LCB_TARGET):.2f} HV (from Block-1 calibration)")
 
 
 # Decode MCMC latents -> compositions
