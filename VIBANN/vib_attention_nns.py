@@ -1387,247 +1387,366 @@ def mc_dropout_samples(model, X_comp, X_load_scaled, num_samples=200, batch_size
 
     return samples
 
+def bootstrap_rmse_ci(y_true, y_pred_mean, n_bootstrap=1000, ci=0.95, seed=1):
 
-def bootstrap_rmse_ci(y_true, y_pred_samples, n_bootstrap=1000, ci=0.95, seed=1):
-    y_true = np.asarray(y_true, dtype=np.float64).reshape(-1)
-    y_pred_samples = np.asarray(y_pred_samples, dtype=np.float64)
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_pred_mean = np.asarray(y_pred_mean, dtype=np.float64)
+    if y_true.ndim != 1 or y_pred_mean.ndim != 1:
+        raise ValueError("Pass one-dimensional measured and MC-mean prediction arrays.")
+    if y_true.shape != y_pred_mean.shape or y_true.size < 2:
+        raise ValueError("Measured and predicted arrays must have the same length (at least two).")
+    if not (np.all(np.isfinite(y_true)) and np.all(np.isfinite(y_pred_mean))):
+        raise ValueError("Bootstrap input contains non-finite measured/predicted values.")
+    if not isinstance(n_bootstrap, (int, np.integer)) or n_bootstrap < 2:
+        raise ValueError("n_bootstrap must be an integer >= 2.")
+    if not np.isfinite(ci) or not 0.0 < ci < 1.0:
+        raise ValueError("ci must be strictly between 0 and 1.")
 
-    if y_pred_samples.ndim != 2:
-        raise ValueError("y_pred_samples must be 2D with shape (S, n).")
-    if y_pred_samples.shape[1] != y_true.shape[0]:
-        raise ValueError("y_pred_samples second dimension must match len(y_true).")
-
-    rng = np.random.default_rng(seed)
-    n = y_true.shape[0]
-
-    # Point estimate using MC mean predictor
-    y_pred_mean_full = y_pred_samples.mean(axis=0)
-    rmse_point = float(np.sqrt(mean_squared_error(y_true, y_pred_mean_full)))
-
+    squared_errors = np.square(y_true - y_pred_mean)
+    if not np.all(np.isfinite(squared_errors)):
+        raise ValueError("Squared residuals are non-finite.")
+    rmse_point = float(np.sqrt(np.mean(squared_errors)))
+    rng_bootstrap = np.random.default_rng(int(seed))
+    n = y_true.size
     rmse_list = np.empty(n_bootstrap, dtype=np.float64)
-
+    bootstrap_indices = np.empty((n_bootstrap, n), dtype=np.int64)
     for b in range(n_bootstrap):
-        idx = rng.integers(0, n, size=n)
-        y_true_b = y_true[idx]
-        y_pred_b = y_pred_samples[:, idx].mean(axis=0)
-        rmse_list[b] = np.sqrt(mean_squared_error(y_true_b, y_pred_b))
+        idx = rng_bootstrap.integers(0, n, size=n)
+        bootstrap_indices[b] = idx
+        rmse_list[b] = np.sqrt(np.mean(squared_errors[idx]))
 
     alpha = 1.0 - ci
-    lower = float(np.percentile(rmse_list, 100.0 * (alpha / 2.0)))
-    upper = float(np.percentile(rmse_list, 100.0 * (1.0 - alpha / 2.0)))
-    rmse_boot_mean = float(rmse_list.mean())
-
-    return rmse_point, rmse_boot_mean, lower, upper, rmse_list
+    lower, upper = np.quantile(rmse_list, [alpha / 2.0, 1.0 - alpha / 2.0])
+    return (rmse_point, float(rmse_list.mean()), float(lower), float(upper),
+            rmse_list, bootstrap_indices)
 
 
-# ==================================
-# MC Dropout UQ (FINAL model)
-# ==================================
-S = 100
+# ===================
+# MC Dropout UQ
+# ===================
+TEST_MC_PASSES = 100
+BOOTSTRAP_REPLICATES = 1000
+BOOTSTRAP_CI_LEVEL = 0.95
+PI_LEVEL = 0.90
+TEST_MC_SEED = int(seed)
+BOOTSTRAP_SEED = int(seed)
+
+def _validated_split_ids(name, values, n_all):
+    ids = np.asarray(values)
+    if ids.ndim != 1 or ids.size == 0 or not np.issubdtype(ids.dtype, np.integer):
+        raise ValueError(f"{name} must be a nonempty one-dimensional integer index vector.")
+    ids = ids.astype(np.int64)
+    if np.any(ids < 0) or np.any(ids >= n_all) or np.unique(ids).size != ids.size:
+        raise ValueError(f"{name} contains invalid or duplicate row indices.")
+    return ids
+
+n_dataset_eval = len(y_all)
+fit_ids = _validated_split_ids("train_fit_idx", train_fit_idx, n_dataset_eval)
+cal_ids = _validated_split_ids("cal_idx", cal_idx, n_dataset_eval)
+test_ids_eval = _validated_split_ids("test_idx", test_idx, n_dataset_eval)
+train_pool_ids = _validated_split_ids("train_idx", train_idx, n_dataset_eval)
+all_split_ids = np.concatenate([fit_ids, cal_ids, test_ids_eval])
+if (all_split_ids.size != n_dataset_eval
+        or not np.array_equal(np.sort(all_split_ids), np.arange(n_dataset_eval))):
+    raise RuntimeError("Train-fit, calibration and test splits overlap or do not cover the dataset.")
+np.testing.assert_array_equal(np.sort(np.concatenate([fit_ids, cal_ids])),
+                              np.sort(train_pool_ids),
+                              err_msg="Training pool does not match its fit and calibration partitions.")
+
+np.testing.assert_array_equal(np.asarray(X_comp_test), np.asarray(X_comp_all)[test_ids_eval])
+np.testing.assert_array_equal(np.asarray(X_load_test_raw).reshape(-1, 1),
+                              np.asarray(X_load_all_raw)[test_ids_eval].reshape(-1, 1))
+y_test_hv = np.asarray(y_all, dtype=np.float64).reshape(-1)[test_ids_eval].copy()
+np.testing.assert_array_equal(y_test_hv, np.asarray(y_test, dtype=np.float64).reshape(-1))
+np.testing.assert_array_equal(y_test_hv, np.asarray(y_test_arr, dtype=np.float64).reshape(-1))
+if not np.all(np.isfinite(y_test_hv)):
+    raise ValueError("Test hardness contains non-finite values.")
 
 X_load_test_scaled = np.asarray(X_load_test, dtype=np.float32).reshape(-1, 1)
+X_load_test_expected = scaler_load_final.transform(
+    np.asarray(X_load_test_raw, dtype=np.float32).reshape(-1, 1)
+).astype(np.float32)
+np.testing.assert_allclose(X_load_test_scaled, X_load_test_expected,
+                           rtol=0.0, atol=1e-7,
+                           err_msg="Test loads were not transformed with the final-model scaler.")
+if not (np.isfinite(y_mu_final) and np.isfinite(y_sd_final) and y_sd_final > 0.0):
+    raise ValueError("Invalid final-model target-scaling parameters.")
+if not (np.all(np.isfinite(X_comp_test)) and np.all(np.isfinite(X_load_test_scaled))):
+    raise ValueError("Test model inputs contain non-finite values.")
 
 y_pred_samples_s = mc_dropout_samples(
     final_model,
     X_comp_test,
     X_load_test_scaled,
-    num_samples=S,
+    num_samples=TEST_MC_PASSES,
     batch_size=512,
-    seed=seed
+    seed=TEST_MC_SEED
 )
+y_pred_samples_s = np.asarray(y_pred_samples_s, dtype=np.float32)
+expected_shape = (TEST_MC_PASSES, y_test_hv.size)
+if y_pred_samples_s.shape != expected_shape or not np.all(np.isfinite(y_pred_samples_s)):
+    raise RuntimeError(f"Invalid scaled MC predictions; expected {expected_shape}.")
 
-y_test_hv = np.asarray(y_test, dtype=np.float32).reshape(-1)
-y_pred_samples_hv = (y_pred_samples_s * y_sd_final + y_mu_final).astype(np.float32)
-y_pred_mean_hv = y_pred_samples_hv.mean(axis=0).astype(np.float32)
+test_mc_draws_hv = (y_pred_samples_s * y_sd_final + y_mu_final).astype(np.float32)
+if not np.all(np.isfinite(test_mc_draws_hv)):
+    raise RuntimeError("Non-finite MC predictions after inverse scaling.")
 
-mu_pred_hv = y_pred_samples_hv.mean(axis=0).astype(np.float32)
-resid = (y_test_hv - mu_pred_hv).astype(np.float32)
+y_pred_mean_hv = np.mean(test_mc_draws_hv, axis=0, dtype=np.float64)
+test_mc_std_hv = np.std(test_mc_draws_hv, axis=0, dtype=np.float64, ddof=0)
+if not np.any(test_mc_std_hv > 1e-6):
+    raise RuntimeError("No meaningful variation in MC hardness draws; verify MC dropout.")
+test_mc_draws_hv.setflags(write=False)
+y_pred_samples_s.setflags(write=False)
+y_pred_mean_hv.setflags(write=False)
+y_test_hv.setflags(write=False)
 
-mad = np.median(np.abs(resid - np.median(resid))).astype(np.float32)
-sigma_noise = float(1.4826 * mad)
-
-if not np.isfinite(sigma_noise) or sigma_noise <= 1e-6:
-    sigma_noise = float(np.sqrt(np.mean(resid**2)))
-
-print(f"[UQ DIAG] sigma_noise (HV) = {sigma_noise:.3f}")
-
-rng = np.random.default_rng(int(seed) + 2025)
-y_pred_samples_hv = (y_pred_samples_hv + rng.normal(0.0, sigma_noise, size=y_pred_samples_hv.shape)).astype(np.float32)
-
-ALPHA = 0.90
-q_lo = (1.0 - ALPHA) / 2.0
+q_lo = (1.0 - PI_LEVEL) / 2.0
 q_hi = 1.0 - q_lo
+y_lo_hv, y_hi_hv = np.quantile(test_mc_draws_hv, [q_lo, q_hi], axis=0)
+if not (np.all(np.isfinite(y_lo_hv)) and np.all(np.isfinite(y_hi_hv))
+        and np.all(y_lo_hv <= y_hi_hv)):
+    raise ValueError("Invalid empirical dropout interval bounds.")
 
-y_lo_hv = np.quantile(y_pred_samples_hv, q_lo, axis=0).astype(np.float32)
-y_hi_hv = np.quantile(y_pred_samples_hv, q_hi, axis=0).astype(np.float32)
-
-if y_test_hv.shape[0] != y_pred_mean_hv.shape[0]:
-    raise ValueError(
-        f"Length mismatch: y_test has {y_test_hv.shape[0]} but predictions have {y_pred_mean_hv.shape[0]}."
-    )
-
-rmse_point, rmse_boot_mean, rmse_lower, rmse_upper, rmse_list = bootstrap_rmse_ci(
+(rmse_point, rmse_boot_mean, rmse_lower, rmse_upper,
+ rmse_list, bootstrap_indices) = bootstrap_rmse_ci(
     y_true=y_test_hv,
-    y_pred_samples=y_pred_samples_hv,
-    n_bootstrap=1000,
-    ci=0.95,
-    seed=seed
+    y_pred_mean=y_pred_mean_hv,
+    n_bootstrap=BOOTSTRAP_REPLICATES,
+    ci=BOOTSTRAP_CI_LEVEL,
+    seed=BOOTSTRAP_SEED
 )
 
-print(f"Test RMSE (MC-mean predictor, HV): {rmse_point:.4f}")
-print(f"Bootstrap RMSE mean: {rmse_boot_mean:.4f} (95% CI: [{rmse_lower:.4f}, {rmse_upper:.4f}])")
-
-
-# ====================
-# Visualizations
-# ====================
-# Predicted vs Actual Hardness with MC Prediction Intervals (HV space)
-y_test_arr  = np.asarray(y_test_hv, dtype=np.float32).reshape(-1)
-y_pred_mean = np.asarray(y_pred_mean_hv, dtype=np.float32).reshape(-1)
-y_lo        = np.asarray(y_lo_hv, dtype=np.float32).reshape(-1)
-y_hi        = np.asarray(y_hi_hv, dtype=np.float32).reshape(-1)
-
-if np.any(y_lo > y_pred_mean) or np.any(y_pred_mean > y_hi):
-    raise ValueError("Invalid PI ordering: expected y_lo <= y_pred_mean <= y_hi for all points.")
-
-yerr_lower = y_pred_mean - y_lo
-yerr_upper = y_hi - y_pred_mean
-
-minv = float(np.min([y_test_arr.min(), y_pred_mean.min(), y_lo.min()]))
-maxv = float(np.max([y_test_arr.max(), y_pred_mean.max(), y_hi.max()]))
-
-pad  = 0.05 * (maxv - minv + 1e-6)
-lo_ax = minv - pad
-hi_ax = maxv + pad
-
-fig, ax = plt.subplots(figsize=(10, 8))
-ax.errorbar(
-    y_test_arr, y_pred_mean,
-    yerr=np.vstack([yerr_lower, yerr_upper]),
-    fmt='o',
-    ecolor='red',
-    alpha=0.8,
-    capsize=4,
-    markeredgewidth=1,
-    markersize=8,
-    label=f"MC PI ({int(ALPHA*100)}%)"
-)
-ax.plot([lo_ax, hi_ax], [lo_ax, hi_ax], 'k--', lw=2)
-
-ax.set_xlim(lo_ax, hi_ax)
-ax.set_ylim(lo_ax, hi_ax)
-
-ax.set_xlabel('Actual Hardness (HV)', fontsize=22, weight='bold')
-ax.set_ylabel('Predicted Hardness (HV)', fontsize=22, weight='bold')
-ax.grid(False)
-ax.tick_params(axis='both', which='major', labelsize=20)
-ax.legend(loc='upper left', fontsize=14)
-
-for spine in ax.spines.values():
-    spine.set_edgecolor('black')
-    spine.set_linewidth(2)
-
-plt.tight_layout()
-plt.savefig(f"pred_vs_actual_with_MC_PI_{int(ALPHA*100)}.jpeg", dpi=600, format='jpeg')
-plt.show()
-
-
-# Uncertainty distribution: use PI width or sigma
-y_lo_arr = np.asarray(y_lo, dtype=np.float32).reshape(-1)
-y_hi_arr = np.asarray(y_hi, dtype=np.float32).reshape(-1)
-
-if np.any(y_hi_arr < y_lo_arr):
-    raise ValueError("Invalid PI bounds: found y_hi < y_lo for some samples.")
-
-pi_width = y_hi_arr - y_lo_arr
-
-fig, ax = plt.subplots(figsize=(10, 8))
-ax.hist(pi_width, bins=30, alpha=0.7, density=False)
-
-ax.set_xlabel(f'Predictive Interval Width ({int(ALPHA*100)}% PI)', fontsize=20, weight='bold')
-ax.set_ylabel('Frequency', fontsize=20, weight='bold')
-ax.grid(False)
-ax.tick_params(axis='both', which='major', labelsize=18)
-
-for spine in ax.spines.values():
-    spine.set_edgecolor('black')
-    spine.set_linewidth(2)
-
-plt.tight_layout()
-plt.savefig(f"distribution_PI_width_{int(ALPHA*100)}.jpeg", dpi=600, format='jpeg')
-plt.show()
-
-
-
-# Frequency vs. RMSE
-rmse_arr = np.asarray(rmse_list, dtype=np.float64).reshape(-1)
-
-plt.figure(figsize=(10, 8))
-counts, bin_edges, _ = plt.hist(rmse_arr, bins=30, alpha=0.7, density=True)
-
-plt.axvline(rmse_mean, linestyle='--', linewidth=2, label=f"Mean RMSE = {rmse_mean:.2f}")
-plt.axvline(rmse_lower, linestyle='--', linewidth=2, label=f"Lower 95% CI = {rmse_lower:.2f}")
-plt.axvline(rmse_upper, linestyle='--', linewidth=2, label=f"Upper 95% CI = {rmse_upper:.2f}")
-
-plt.xlabel("RMSE", fontsize=14)
-plt.ylabel("Density", fontsize=14)
-plt.title("Bootstrap Distribution of RMSE", fontsize=14)
-plt.legend(frameon=True)
-plt.tight_layout()
-plt.savefig("bootstrap_rmse_distribution.jpeg", dpi=600, format="jpeg")
-plt.show()
-
-
-# ============================
-# Final Metrics
-# ============================
-y_true = np.asarray(y_test_arr, dtype=np.float32).reshape(-1)
-y_pred_mean_vec = np.asarray(y_pred_mean, dtype=np.float32).reshape(-1)
-y_pred = y_pred_mean_vec
-
-# Finite checks
-if y_true.shape[0] != y_pred.shape[0]:
-    raise ValueError(f"Length mismatch: y_true={y_true.shape[0]} vs y_pred={y_pred.shape[0]}")
-
-if not np.all(np.isfinite(y_true)):
-    bad = np.where(~np.isfinite(y_true))[0][:10]
-    raise ValueError(f"Non-finite values in y_true at indices {bad} (showing up to 10).")
-
-if not np.all(np.isfinite(y_pred)):
-    bad = np.where(~np.isfinite(y_pred))[0][:10]
-    raise ValueError(f"Non-finite values in y_pred at indices {bad} (showing up to 10).")
-
-# Core metrics
+# =================
+# Final Metrics 
+# =================
+y_test_arr = y_test_hv
+y_pred_mean = y_pred_mean_hv
+y_true = y_test_hv
+y_pred_mean_vec = y_pred_mean_hv
+y_pred = y_pred_mean_hv
 rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
-mae  = float(mean_absolute_error(y_true, y_pred))
-r2   = float(r2_score(y_true, y_pred))
+mae = float(mean_absolute_error(y_true, y_pred))
+r2 = float(r2_score(y_true, y_pred))
+np.testing.assert_allclose(rmse, rmse_point, rtol=0.0, atol=1e-10,
+                           err_msg="Bootstrap point RMSE and reported test RMSE differ.")
 
-# MAPE
 eps = 1e-6
 mask = np.abs(y_true) > eps
 mape = float(mean_absolute_percentage_error(y_true[mask], y_pred[mask])) if np.any(mask) else float("nan")
-
-# Normalized RMSE
-yrng = float(np.max(y_true) - np.min(y_true))
-nrmse_range = float(rmse / (yrng + 1e-12))
-
-# Tail performance
+yrng = float(np.ptp(y_true))
+nrmse_range = float(rmse / yrng) if yrng > 0.0 else float("nan")
 q = 0.85
 thr = float(np.quantile(y_true, q))
 tail = y_true >= thr
-
 if np.sum(tail) >= 5:
     rmse_tail = float(np.sqrt(mean_squared_error(y_true[tail], y_pred[tail])))
-    mae_tail  = float(mean_absolute_error(y_true[tail], y_pred[tail]))
+    mae_tail = float(mean_absolute_error(y_true[tail], y_pred[tail]))
 else:
     rmse_tail, mae_tail = float("nan"), float("nan")
 
-print(f"Test RMSE: {rmse:.4f}")
-print(f"Test MAE:  {mae:.4f}")
-print(f"Test R²:   {r2:.4f}")
-print(f"Test NRMSE (range): {nrmse_range:.4f}")
-print(f"Test MAPE: {mape:.4f}")
-print(f"Tail metrics (y >= q{int(q*100)}={thr:.3f}, n={int(np.sum(tail))}): RMSE={rmse_tail:.4f}, MAE={mae_tail:.4f}")
+print(f"Test RMSE (MC mean): {rmse:.4f} HV "
+      f"({100*BOOTSTRAP_CI_LEVEL:g}% paired-bootstrap percentile CI: [{rmse_lower:.4f}, {rmse_upper:.4f}] HV)")
+print(f"Bootstrap replicate mean RMSE (diagnostic only): {rmse_boot_mean:.4f} HV")
+print(f"Test MAE: {mae:.4f} HV")
+print(f"Test R2: {r2:.4f}")
+print(f"Test NRMSE (range, ratio): {nrmse_range:.4f}")
+print(f"Test MAPE: {100*mape:.4f}%")
+print(f"Tail metrics (y >= q{int(q*100)}={thr:.3f}, n={int(np.sum(tail))}): "
+      f"RMSE={rmse_tail:.4f} HV, MAE={mae_tail:.4f} HV")
+
+from hashlib import sha256
+test_eval_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+test_eval_dir = Path(f"test_rmse_seed_{int(seed)}_{test_eval_stamp}")
+test_eval_dir.mkdir(parents=True, exist_ok=False)
+
+split_role = np.empty(n_dataset_eval, dtype=object)
+split_role[fit_ids] = "train_fit"
+split_role[cal_ids] = "calibration_validation"
+split_role[test_ids_eval] = "test"
+pd.DataFrame({
+    "dataset_row_index0": np.arange(n_dataset_eval),
+    "csv_data_record_1based": np.arange(1, n_dataset_eval + 1),
+    "split_role": split_role,
+    "actual_HV": np.asarray(y_all, dtype=np.float64).reshape(-1),
+    "load_N": np.asarray(X_load_all_raw, dtype=np.float64).reshape(-1),
+}).to_csv(test_eval_dir / "split_manifest.csv", index=False, float_format="%.17g")
+
+y_lo = y_lo_hv
+y_hi = y_hi_hv
+pi_width = y_hi - y_lo
+residual_hv = y_true - y_pred
+point_inside = (y_pred >= y_lo) & (y_pred <= y_hi)
+test_predictions = pd.DataFrame({
+    "dataset_row_index0": test_ids_eval,
+    "csv_data_record_1based": test_ids_eval + 1,
+    "split_role": "test",
+    "load_N": np.asarray(X_load_test_raw, dtype=np.float64).reshape(-1),
+    "actual_HV": y_true,
+    "predicted_MC_mean_HV": y_pred,
+    "residual_actual_minus_predicted_HV": residual_hv,
+    "absolute_error_HV": np.abs(residual_hv),
+    "squared_error_HV2": residual_hv**2,
+    "MC_dropout_std_HV": test_mc_std_hv,
+    "MC_interval_lower_HV": y_lo,
+    "MC_interval_upper_HV": y_hi,
+    "MC_interval_width_HV": pi_width,
+    "actual_in_MC_interval": (y_true >= y_lo) & (y_true <= y_hi),
+    "MC_mean_in_MC_interval": point_inside,
+})
+for i, element in enumerate(composition_cols):
+    test_predictions[f"composition_fraction_{element}"] = np.asarray(X_comp_test)[:, i]
+test_predictions.to_csv(test_eval_dir / "test_predictions_source_data.csv",
+                        index=False, float_format="%.17g")
+
+metrics_df = pd.DataFrame([{
+    "seed": int(seed),
+    "n_test": y_true.size,
+    "n_train_fit": fit_ids.size,
+    "n_calibration_validation": cal_ids.size,
+    "n_MC_passes": TEST_MC_PASSES,
+    "n_bootstrap": BOOTSTRAP_REPLICATES,
+    "CI_level": BOOTSTRAP_CI_LEVEL,
+    "RMSE_HV": rmse,
+    "RMSE_CI_lower_HV": rmse_lower,
+    "RMSE_CI_upper_HV": rmse_upper,
+    "bootstrap_mean_RMSE_HV_diagnostic": rmse_boot_mean,
+    "MAE_HV": mae,
+    "R2": r2,
+    "MAPE_ratio": mape,
+    "MAPE_percent": 100*mape,
+    "NRMSE_range_ratio": nrmse_range,
+    "tail_threshold_quantile": q,
+    "tail_threshold_HV": thr,
+    "n_tail": int(tail.sum()),
+    "tail_RMSE_HV": rmse_tail,
+    "tail_MAE_HV": mae_tail,
+    "MC_interval_nominal_mass": PI_LEVEL,
+    "MC_interval_empirical_test_coverage": float(np.mean((y_true >= y_lo) & (y_true <= y_hi))),
+    "MC_dropout_mean_std_HV": float(np.mean(test_mc_std_hv)),
+    "MC_mean_interval_width_HV": float(np.mean(pi_width)),
+    "n_MC_means_outside_central_interval": int(np.sum(~point_inside)),
+    "bootstrap_unit": "paired_test_row",
+    "CI_method": "percentile",
+    "prediction_type": "unaugmented_MC_dropout_mean",
+    "synthetic_observation_noise": False,
+}])
+metrics_df.to_csv(test_eval_dir / "test_metrics_and_bootstrap_ci.csv",
+                  index=False, float_format="%.17g")
+pd.DataFrame({
+    "replicate_1based": np.arange(1, BOOTSTRAP_REPLICATES + 1),
+    "RMSE_HV": rmse_list
+}).to_csv(test_eval_dir / "bootstrap_rmse_replicates.csv", index=False, float_format="%.17g")
+
+reloaded_test = pd.read_csv(test_eval_dir / "test_predictions_source_data.csv",
+                            float_precision="round_trip")
+np.testing.assert_array_equal(reloaded_test["dataset_row_index0"].to_numpy(), test_ids_eval)
+np.testing.assert_array_equal(reloaded_test["actual_HV"].to_numpy(), y_true)
+np.testing.assert_array_equal(reloaded_test["predicted_MC_mean_HV"].to_numpy(), y_pred)
+reloaded_rmse = np.sqrt(mean_squared_error(reloaded_test["actual_HV"],
+                                          reloaded_test["predicted_MC_mean_HV"]))
+np.testing.assert_allclose(reloaded_rmse, rmse, rtol=0.0, atol=1e-10)
+np.testing.assert_allclose(mean_absolute_error(reloaded_test["actual_HV"],
+                                              reloaded_test["predicted_MC_mean_HV"]),
+                           mae, rtol=0.0, atol=1e-10)
+np.testing.assert_allclose(r2_score(reloaded_test["actual_HV"],
+                                  reloaded_test["predicted_MC_mean_HV"]),
+                           r2, rtol=0.0, atol=1e-12)
+with np.load(test_eval_dir / "test_prediction_bootstrap_audit.npz", allow_pickle=False) as audit:
+    np.testing.assert_array_equal(audit["mc_draws_hv"].mean(axis=0, dtype=np.float64), y_pred)
+    idx = audit["bootstrap_test_position_indices"]
+    replayed = np.sqrt(np.mean(audit["squared_errors_hv2"][idx], axis=1))
+    np.testing.assert_allclose(replayed, audit["bootstrap_rmse_hv"], rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(np.quantile(replayed, [(1-BOOTSTRAP_CI_LEVEL)/2,
+                                     1-(1-BOOTSTRAP_CI_LEVEL)/2]),
+                               [rmse_lower, rmse_upper], rtol=0.0, atol=1e-10)
+
+eval_metadata = {
+    "data_file": Path(DATA_PATH).name,
+    "data_sha256": sha256(Path(DATA_PATH).read_bytes()).hexdigest(),
+    "seed": int(seed),
+    "model_name": final_model.name,
+    "tensorflow_version": tf.__version__,
+    "numpy_version": np.__version__,
+    "n_MC_passes": TEST_MC_PASSES,
+    "bootstrap_seed": BOOTSTRAP_SEED,
+    "n_bootstrap": BOOTSTRAP_REPLICATES,
+    "confidence_level": BOOTSTRAP_CI_LEVEL,
+    "interval_nominal_mass": PI_LEVEL,
+    "point_estimator": "arithmetic mean of unaugmented MC-dropout hardness draws",
+    "bootstrap_estimand": "unweighted test-set RMSE conditional on the fixed trained model, split and MC mean",
+    "resampling": "paired test rows, with replacement",
+    "interval_type": "empirical central MC-dropout quantiles; no residual-noise calibration",
+    "row_identity": "zero-based position in original loaded CSV; record number excludes header",
+    "limitations": "Row-level percentile CI assumes exchangeable test observations; no training-seed, model fitting, MC or split variation is included. Exact MC draw matrix saved; seed alone is not a guarantee of backend-independent draws."
+}
+(test_eval_dir / "test_evaluation_metadata.json").write_text(
+    json.dumps(eval_metadata, indent=2), encoding="utf-8"
+)
+print(f"Source Data and fixed-estimator audit verified: {test_eval_dir}")
+
+# ============================
+# Visualizations
+# ============================
+minv = float(np.min([y_true.min(), y_pred.min(), y_lo.min()]))
+maxv = float(np.max([y_true.max(), y_pred.max(), y_hi.max()]))
+pad = 0.05 * (maxv - minv + 1e-6)
+lo_ax, hi_ax = minv - pad, maxv + pad
+fig, ax = plt.subplots(figsize=(10, 8))
+ax.vlines(y_true, y_lo, y_hi, color="red", alpha=0.6,
+          label=f"Central MC-dropout interval ({100*PI_LEVEL:g}%)")
+ax.scatter(y_true, y_pred, s=55, alpha=0.85, label="MC mean", zorder=3)
+ax.plot([lo_ax, hi_ax], [lo_ax, hi_ax], "k--", lw=2)
+ax.set_xlim(lo_ax, hi_ax)
+ax.set_ylim(lo_ax, hi_ax)
+ax.set_xlabel("Actual Hardness (HV)", fontsize=22, weight="bold")
+ax.set_ylabel("Predicted Hardness (HV)", fontsize=22, weight="bold")
+ax.grid(False)
+ax.tick_params(axis="both", which="major", labelsize=20)
+ax.legend(loc="upper left", fontsize=12)
+for spine in ax.spines.values():
+    spine.set_edgecolor("black")
+    spine.set_linewidth(2)
+fig.tight_layout()
+fig.savefig(test_eval_dir / f"pred_vs_actual_with_MC_PI_{int(100*PI_LEVEL)}.jpeg",
+            dpi=600, format="jpeg")
+plt.show()
+
+fig, ax = plt.subplots(figsize=(10, 8))
+ax.hist(pi_width, bins=30, alpha=0.7, density=False)
+ax.set_xlabel(f"MC-dropout interval width ({100*PI_LEVEL:g}%, HV)", fontsize=18, weight="bold")
+ax.set_ylabel("Frequency", fontsize=20, weight="bold")
+ax.grid(False)
+ax.tick_params(axis="both", which="major", labelsize=18)
+for spine in ax.spines.values():
+    spine.set_edgecolor("black")
+    spine.set_linewidth(2)
+fig.tight_layout()
+fig.savefig(test_eval_dir / f"distribution_PI_width_{int(100*PI_LEVEL)}.jpeg",
+            dpi=600, format="jpeg")
+plt.show()
+
+rmse_arr = np.asarray(rmse_list, dtype=np.float64)
+fig, ax = plt.subplots(figsize=(10, 8))
+if np.ptp(rmse_arr) > 0.0:
+    ax.hist(rmse_arr, bins=30, alpha=0.7, density=True)
+    ax.set_ylabel("Density (1/HV)", fontsize=14)
+else:
+    ax.hist(rmse_arr, bins=1, alpha=0.7, density=False)
+    ax.set_ylabel("Frequency", fontsize=14)
+ax.axvline(rmse_point, color="black", linestyle="-", linewidth=2,
+           label=f"Test RMSE = {rmse_point:.2f} HV")
+ax.axvline(rmse_boot_mean, color="tab:blue", linestyle=":", linewidth=2,
+           label=f"Bootstrap mean = {rmse_boot_mean:.2f} HV (diagnostic)")
+ax.axvline(rmse_lower, color="tab:red", linestyle="--", linewidth=2,
+           label=f"Lower {100*BOOTSTRAP_CI_LEVEL:g}% CI = {rmse_lower:.2f} HV")
+ax.axvline(rmse_upper, color="tab:red", linestyle="--", linewidth=2,
+           label=f"Upper {100*BOOTSTRAP_CI_LEVEL:g}% CI = {rmse_upper:.2f} HV")
+ax.set_xlabel("RMSE (HV)", fontsize=14)
+ax.set_title("Paired test-row bootstrap of RMSE", fontsize=14)
+ax.legend(frameon=True)
+fig.tight_layout()
+fig.savefig(test_eval_dir / "bootstrap_rmse_distribution.jpeg", dpi=600, format="jpeg")
+plt.show()
 
 
 # =================================
@@ -4947,19 +5066,6 @@ tsne_df["HV_sigma"] = sigma_all
 
 tsne_df.to_csv(latent_analysis_dir / "tSNE_latent_original_sampled_optimized.csv", index=False)
 
-np.savez_compressed(
-    latent_analysis_dir / "latent_visualization_audit.npz",
-    composition_cols=np.asarray(composition_cols, dtype=str),
-    original_latent=Z0, sampled_latent=Z1, optimized_latent=Z2,
-    original_compositions=Xc0, sampled_compositions=Xc1, optimized_compositions=Xc2,
-    original_mc_hv=vis_mc_original, sampled_mc_hv=vis_mc_sampled,
-    optimized_mc_hv=vis_mc_optimized,
-    original_load_scaled=Xl0, sampled_load_scaled=Xl1, optimized_load_scaled=Xl2,
-    design_load_raw=VIS_DESIGN_LOAD, seed=int(seed),
-    tsne_coordinates=latent_tsne, tsne_preprocessed_latents=Z_std,
-    tsne_label=np.asarray(labels, dtype=str),
-)
-print(f"Latent analysis outputs: {latent_analysis_dir}")
 print("Saved: tSNE_latent_original_sampled_optimized.jpeg")
 print("Saved: tSNE_latent_original_sampled_optimized.csv")
 
